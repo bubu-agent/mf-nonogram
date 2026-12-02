@@ -1037,13 +1037,99 @@ function toFilledGrid(p, grid01) {
 // set's worst-case wall stays bounded however hard the draw is.
 let govLeft = 22000000;
 
+// Reinforced BP: plain loopy BP plus a per-cell prior that is pulled toward
+// the current belief after every round (geometric reinforcement, clamped).
+// Plain BP stalls unpolarized on the hardest draws (raw distance ~350);
+// reinforcement snaps it into a coherent basin (raw ~25-70 on the same
+// draws). Best round (by exact distance) wins, so it never does worse than
+// its own trajectory. Deterministic: fixed rounds, no clock, no PRNG.
+function solveRBP(p, rowDFA, colDFA, rounds, itersPer, damp, gamma) {
+  const W = p.width, H = p.height, N = W * H;
+  const mR = new Float64Array(N).fill(0.5);
+  const mC = new Float64Array(N).fill(0.5);
+  const prior = new Float64Array(N);
+  const maxS = Math.max(...rowDFA.map((d) => d.S), ...colDFA.map((d) => d.S));
+  const maxL = Math.max(W, H);
+  const F = new Float64Array((maxL + 1) * maxS);
+  const B = new Float64Array((maxL + 1) * maxS);
+  const w = new Float64Array(maxL);
+  const marg = new Float64Array(maxL);
+  const clampP = (v) => Math.min(0.999999, Math.max(0.000001, v));
+  const sig = (z) => 1 / (1 + Math.exp(-z));
+  const logit = (v) => Math.log(v / (1 - v));
+  let bestGrid = null, bestRaw = Infinity;
+  for (let round = 0; round < rounds; round++) {
+    for (let it = 0; it < itersPer; it++) {
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) { const c = y * W + x; w[x] = sig(logit(mC[c]) + prior[c]); }
+        if (!lineMarginalsBP(rowDFA[y], W, w, F, B, marg)) continue;
+        for (let x = 0; x < W; x++) {
+          const c = y * W + x;
+          const nv = clampP(marg[x]);
+          mR[c] = Math.exp(damp * Math.log(mR[c]) + (1 - damp) * Math.log(nv));
+        }
+      }
+      for (let x = 0; x < W; x++) {
+        for (let y = 0; y < H; y++) { const c = y * W + x; w[y] = sig(logit(mR[c]) + prior[c]); }
+        if (!lineMarginalsBP(colDFA[x], H, w, F, B, marg)) continue;
+        for (let y = 0; y < H; y++) {
+          const c = y * W + x;
+          const nv = clampP(marg[y]);
+          mC[c] = Math.exp(damp * Math.log(mC[c]) + (1 - damp) * Math.log(nv));
+        }
+      }
+    }
+    const grid = new Uint8Array(N);
+    for (let i = 0; i < N; i++) {
+      const a = sig(logit(mR[i]) + prior[i]), b = sig(logit(mC[i]) + prior[i]);
+      const p1 = a * b, p0 = (1 - a) * (1 - b);
+      const bel = p1 + p0 > 0 ? p1 / (p1 + p0) : 0.5;
+      grid[i] = bel >= 0.5 ? 1 : 0;
+      prior[i] = Math.max(-6, Math.min(6, prior[i] + gamma * (bel - 0.5) * 2));
+    }
+    const R = makeRepair(p, grid);
+    if (R.total < bestRaw) { bestRaw = R.total; bestGrid = grid.slice(); }
+    if (R.total === 0) break;
+  }
+  return { grid: bestGrid, raw: bestRaw };
+}
+
+function badLinesOf(R) {
+  const br = [], bc = [];
+  for (let y = 0; y < R.H; y++) if (R.rowDist[y] > 0) br.push(y);
+  for (let x = 0; x < R.W; x++) if (R.colDist[x] > 0) bc.push(x);
+  return { br, bc };
+}
+
+// Seed grid that frees a RECTANGLE around the bad-line bounding box (plus
+// the bad rows/cols themselves) instead of seedGridFor's full cross. The
+// residual error of a near-miss grid is an alternating chain of block
+// slides; at low distance the chain is spatially local but leaves the
+// cross, which is why cross seeds refute at distance 2 while a rectangle
+// seed solves. Only sound as a closer: the returned grid is exact-verified
+// by the search itself.
+function rectStartFor(R, m) {
+  const { W, H } = R;
+  const { br, bc } = badLinesOf(R);
+  if (!br.length || !bc.length) return null;
+  const y0 = Math.max(0, Math.min(...br) - m), y1 = Math.min(H - 1, Math.max(...br) + m);
+  const x0 = Math.max(0, Math.min(...bc) - m), x1 = Math.min(W - 1, Math.max(...bc) + m);
+  const brS = new Set(br), bcS = new Set(bc);
+  const st = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const free = (y >= y0 && y <= y1 && x >= x0 && x <= x1) || brS.has(y) || bcS.has(x);
+    st[y * W + x] = free ? UNKNOWN : (R.grid[y * W + x] === 1 ? FILLED : EMPTY);
+  }
+  return st;
+}
+
 // Full BP portfolio for one big instance. Returns a 0/1 grid or null.
 function bpPipeline(p) {
   const saved = govLeft;
   const capStart = Math.min(govLeft, 10000000);
   govLeft = capStart;
   const r = bpPipelineInner(p);
-  govLeft = saved - (capStart - govLeft);
+  govLeft = Math.max(0, saved - (capStart - govLeft));
   return r;
 }
 
@@ -1052,67 +1138,291 @@ function bpPipelineInner(p) {
   const t0p = Date.now();
   const rowDFA = p.rows.map(buildDFA);
   const colDFA = p.cols.map(buildDFA);
-  const N = p.width * p.height;
   const charge = (oc0) => { govLeft -= Math.ceil((opCount - oc0) * 0.008); };
-  let oc = opCount;
-  const bpRes = solveBP(p, rowDFA, colDFA, 90, 0.5);
-  const R = makeRepair(p, bpRes.grid);
-  descent(R);
-  charge(oc);
-  dbg('bp+descent dist=' + R.total + ' gov=' + govLeft);
-  if (R.total === 0) return R.grid;
-  if (govLeft > 1500000) { oc = opCount; polish(R, 10); charge(oc); dbg('polish dist=' + R.total + ' gov=' + govLeft); }
-  if (R.total === 0) return R.grid;
-  const seedTry = (win, budget, tag, RR) => {
-    if (govLeft < 300000) return null;
-    const b = Math.min(budget, Math.max(20000, (govLeft / 8) | 0));
-    const start = seedGridFor(p, (RR ?? R).grid, win);
+
+  // Best grid seen anywhere in the portfolio (by exact distance); every
+  // late phase works from it, never from a worse basin.
+  let bestGrid = null, bestTotal = Infinity;
+  const noteGrid = (g01, total) => { if (total < bestTotal) { bestTotal = total; bestGrid = Uint8Array.from(g01); } };
+  // Closer-range basins (dist <= 24), best first, deduplicated: Phase D
+  // runs the full ladder on each, because different basins seed
+  // differently — the variant basin's seeds have closed instances the
+  // main basin's could not (set-Q i009, set-S i009).
+  const candidates = [];
+  const gridHash = (g01) => {
+    let h = 0;
+    for (let i = 0; i < g01.length; i += 37) h = (h * 31 + g01[i] * (i + 1)) >>> 0;
+    return h;
+  };
+  const noteCandidate = (g01, total) => {
+    if (total > 24) return;
+    const h = gridHash(g01);
+    if (candidates.some((c) => c.h === h)) return;
+    candidates.push({ grid: Uint8Array.from(g01), total, h, laddered: false });
+    candidates.sort((a, b) => a.total - b.total);
+    if (candidates.length > 4) candidates.length = 4;
+  };
+
+  // Attempt discipline (mirrors main2's economics, which never starved
+  // a set): work budgets are FIXED per attempt type — a div-capped
+  // budget strangled two measured wins (rect12 needed 49,701 work;
+  // vseed4 needed 100,492) — and the expensive attempt types are
+  // COUNTED per instance, with a governor floor under everything.
+  const attempts = { seed4: 3, seed10: 1, rect6: 6, rect12: 2, rect20: 2 };
+  const trySeed = (start, budget, tag) => {
+    if (!start) return null;
+    if (tag.startsWith('rect')) {
+      let unk = 0;
+      for (let i = 0; i < start.length; i++) if (start[i] === UNKNOWN) unk++;
+      const lim = tag === 'rect20' ? 0.52 : tag === 'rect12' ? 0.70 : 0.85;
+      if (unk > start.length * lim) { dbg(tag + ' skip-size frac=' + (unk / start.length).toFixed(2)); return null; }
+    }
+    const kind = tag.startsWith('rect') ? tag : tag;
+    if (kind in attempts) {
+      if (attempts[kind] <= 0) return null;
+      attempts[kind]--;
+    }
+    if (govLeft < 1200000) {
+      if (tag !== 'seed0' || govLeft < 300000) return null;
+      budget = Math.min(budget, 8000);
+    }
     const oc0 = opCount;
-    const g = seededSearch(p, start, b);
+    const g = seededSearch(p, start, budget);
     charge(oc0);
-    dbg(tag + ' win=' + win + ' ' + (g ? 'SOLVED' : 'no') + ' work=' + work + ' gov=' + govLeft);
+    dbg(tag + ' ' + (g ? 'SOLVED' : 'no') + ' work=' + work + ' gov=' + govLeft);
     return g ? to01(p, g) : null;
   };
-  let g = seedTry(0, 50000, 'seed');
-  if (g) return g;
-  g = seedTry(4, 150000, 'seed');
-  if (g) return g;
-  if (R.total >= 8 && govLeft > 3000000) {
-    oc = opCount;
-    const g2 = solveBP(p, rowDFA, colDFA, 90, 0.3).grid;
-    const R2 = makeRepair(p, g2);
-    descent(R2);
-    charge(oc);
-    dbg('variant descent dist=' + R2.total + ' gov=' + govLeft);
-    if (R2.total === 0) return R2.grid;
-    if (R2.total <= R.total + 6) {
-      if (govLeft > 1500000) { const oc2 = opCount; polish(R2, 10); govLeft -= Math.ceil((opCount - oc2) * 0.008); dbg('variant polish dist=' + R2.total); }
-      if (R2.total === 0) return R2.grid;
-      g = seedTry(0, 50000, 'vseed', R2);
-      if (g) return g;
-      g = seedTry(4, 150000, 'vseed', R2);
+
+  // Exact closers from a descended+polished repair state. Per-basin
+  // closers are deliberately cheap (seed0 + rect6): an exhausting seed
+  // search costs ~50 gov/work, so running the full ladder after every
+  // basin would drain the governor before the good basins arrive. The
+  // full ladder (rect12/20, seed4/10) runs only from the best grid in
+  // the late phases.
+  const closersLight = (R) => {
+    if (R.total === 0) return R.grid;
+    let g = trySeed(seedGridFor(p, R.grid, 0), 15000, 'seed0');
+    if (g) return g;
+    const { br, bc } = badLinesOf(R);
+    if (R.total <= 20 && br.length + bc.length <= 14) {
+      g = trySeed(rectStartFor(R, 6), 8000, 'rect6');
       if (g) return g;
     }
-    if (R2.total < R.total) {
-      R.grid.set(R2.grid);
-      for (let y = 0; y < R.H; y++) for (let x = 0; x < R.W; x++) R.gridT[x * R.H + y] = R.grid[y * R.W + x];
-      R.refreshRows(); R.refreshCols(); R.syncTotal();
-      if (R.total === 0) return R.grid;
+    return null;
+  };
+  const closersMid = (R) => {
+    if (R.total === 0) return R.grid;
+    let g = closersLight(R);
+    if (g) return g;
+    const { br, bc } = badLinesOf(R);
+    const rects = () => {
+      if (R.total > 12 || br.length + bc.length > 14) return null;
+      for (const m of [12, 20]) {
+        const s = trySeed(rectStartFor(R, m), m === 12 ? 60000 : 45000, 'rect' + m);
+        if (s) return s;
+      }
+      return null;
+    };
+    // Order by distance: at dist <= 8 the rect ladder holds the proven
+    // wins and seed refutations are cheap, so rects go first; at dist
+    // 9-20 seed4 is the proven winner (rects mostly exhaust there), so
+    // it leads and gets a larger governor slice (div 65) — a 150k-work
+    // seed4 win costs ~4.8M gov.
+    if (R.total <= 8) {
+      g = rects();
+      if (g) return g;
+      g = trySeed(seedGridFor(p, R.grid, 4), 150000, 'seed4');
+      if (g) return g;
+    } else {
+      g = trySeed(seedGridFor(p, R.grid, 4), 150000, 'seed4');
+      if (g) return g;
+      g = rects();
+      if (g) return g;
+    }
+    return null;
+  };
+  // seed10 runs only after every candidate basin has had its seed4:
+  // in main2's winning Q-i009 sequence the variant basin's seed4 —
+  // not a seed10 from the main basin — was the closer, and a 120k
+  // seed10 exhaustion in between would have starved it.
+  const seed10FromBest = () => {
+    if (!candidates.length || govLeft < 3000000) return null;
+    const R = makeRepair(p, candidates[0].grid);
+    return trySeed(seedGridFor(p, R.grid, 10), 120000, 'seed10');
+  };
+
+  // One basin: repair -> descent -> polish -> note best -> closers. A
+  // basin already in close range (dist <= 12) gets the FULL ladder at
+  // once, while the governor is still fat; wider basins get the cheap
+  // attempts only.
+  const runBasin = (grid01, tag) => {
+    const oc = opCount;
+    const R = makeRepair(p, grid01);
+    descent(R);
+    if (R.total > 0) polish(R, 10);
+    charge(oc);
+    noteGrid(R.grid, R.total);
+    noteCandidate(R.grid, R.total);
+    dbg(tag + ' dist=' + R.total + ' gov=' + govLeft);
+    if (R.total === 0) return R.grid;
+    if (R.total <= 12) {
+      const cand = candidates.find((c) => c.h === gridHash(R.grid));
+      if (cand) cand.laddered = true;
+      return closersMid(R);
+    }
+    if (R.total <= 20) return closersLight(R);
+    return trySeed(seedGridFor(p, R.grid, 0), 15000, 'seed0');
+  };
+
+  // Full closer ladders for every candidate that has not had one yet.
+  const phaseD = () => {
+    if (!candidates.length || govLeft <= 800000) return null;
+    for (const cand of candidates) {
+      if (govLeft < 800000) break;
+      if (cand.laddered) continue;
+      cand.laddered = true;
+      const R = makeRepair(p, cand.grid);
+      const s = closersMid(R);
+      if (s) return s;
+    }
+    return null;
+  };
+
+  // Adaptive min-conflicts: 6k-step bursts (mcFinish restores its own
+  // best grid, so bursts compose monotonically). Another burst is
+  // bought only when the last one cut the distance by >= 20% or the
+  // grid is in endgame range (dist <= 8); the governor reserve stays
+  // untouchable outside endgame. At most 8 bursts (48k steps).
+  const mcAdaptive = (R, reserve) => {
+    let bursts = 0;
+    while (R.total > 0 && bursts < 8) {
+      if (govLeft <= 1200000) break;
+      if (R.total > 8 && govLeft <= reserve) break;
+      const before = R.total;
+      const oc0 = opCount;
+      mcFinish(R, 6000);
+      charge(oc0);
+      bursts++;
+      dbg('mc burst dist=' + R.total + ' gov=' + govLeft);
+      if (R.total === 0) break;
+      if (R.total >= before) break; // plateaued burst: never buy another
+      if (R.total > 8 && R.total > before - Math.max(1, (before * 0.2) | 0)) break;
+    }
+  };
+
+  // Phase A: plain BP (the proven basin for most draws).
+  let oc = opCount;
+  const bpA = solveBP(p, rowDFA, colDFA, 90, 0.5);
+  charge(oc);
+  let g = runBasin(bpA.grid, 'bp');
+  if (g) return g;
+
+  // Phase B: damping-0.3 variant BP (a different basin; won set-S i009
+  // and set-Q i009 — its seeds close instances the main basin cannot).
+  // It is a single cheap basin, so it always runs when affordable; the
+  // expensive RBP ensemble below is what gets gated on basin quality.
+  if (govLeft > 1800000) {
+    oc = opCount;
+    const bpB = solveBP(p, rowDFA, colDFA, 90, 0.3);
+    charge(oc);
+    g = runBasin(bpB.grid, 'vbp');
+    if (g) return g;
+  }
+
+  // Phase C1: the single best RBP variant runs BEFORE the expensive
+  // seed ladders — it is cheaper (~0.9M gov) than one seed4 exhaustion
+  // (~4.4M) and on set-S i008 it is the whole rescue (dist 16 -> 4),
+  // while on set-Q i009 it costs little enough that both seed4
+  // attempts still fit after it.
+  if (govLeft > 3000000) {
+    oc = opCount;
+    const rb = solveRBP(p, rowDFA, colDFA, 10, 10, 0.3, 0.55);
+    charge(oc);
+    if (rb.grid) {
+      g = runBasin(rb.grid, 'rbp');
+      if (g) return g;
     }
   }
-  const mcBudget = Math.min(45000, ((govLeft * 0.8) / 145) | 0);
-  if (mcBudget >= 8000) {
+
+  // Phase M (early): ONE 6k-step MC probe burst from the best basin
+  // before the seed ladders. The burst is a measurement, not an
+  // investment: only a >= 40% distance cut (X-i008: 12 -> 4) earns the
+  // closer ladder from the MC grid. A shallow cut (Q-i009: 14 -> 12)
+  // spends ~0.95M and stops — Q-i009's win needs nearly the whole
+  // 10M cap for its two seed4 attempts (basins 2.4M + exhaust 4.4M +
+  // winning seed 2.9M), so any larger early spend starves it.
+  if (bestGrid && bestTotal >= 2 && govLeft > 3500000) {
+    const R = makeRepair(p, bestGrid);
+    const before = R.total;
     oc = opCount;
-    const st = mcFinish(R, mcBudget);
+    mcFinish(R, 6000);
     charge(oc);
-    dbg('mc steps=' + st + ' dist=' + R.total + ' gov=' + govLeft);
+    dbg('mc probe dist=' + R.total + ' gov=' + govLeft);
     if (R.total === 0) return R.grid;
-    if (govLeft > 1500000) { oc = opCount; polish(R, 10); charge(oc); dbg('polish2 dist=' + R.total + ' gov=' + govLeft); }
+    if (R.total > 0) polish(R, 10);
+    noteGrid(R.grid, R.total);
+    if (before - R.total >= Math.max(2, before * 0.4) && govLeft > 800000) {
+      g = closersMid(R);
+      if (g) return g;
+    }
+  }
+
+  // Phase D: full closers from every closer-range candidate basin
+  // BEFORE the rest of the RBP ensemble and min-conflicts (the closers
+  // are the proven winners at distance <= 20 and must not be starved).
+  g = phaseD();
+  if (g) return g;
+
+  // Phase C: reinforced-BP ensemble. Reinforcement is the only basin
+  // generator that moves the BP-hostile draws (post-descent 24-46 where
+  // plain BP sits at 88-166); variants trade damping/gamma/schedule.
+  const rbpVariants = [
+    [0.5, 0.35, 14, 8], [0.3, 0.9, 8, 12], [0.5, 0.55, 10, 10],
+    [0.4, 0.8, 8, 12],
+  ];
+  for (const [damp, gamma, rounds, itersPer] of rbpVariants) {
+    if (govLeft < 3000000) break;
+    oc = opCount;
+    const rb = solveRBP(p, rowDFA, colDFA, rounds, itersPer, damp, gamma);
+    charge(oc);
+    if (!rb.grid) continue;
+    g = runBasin(rb.grid, 'rbp');
+    if (g) return g;
+  }
+
+  g = phaseD();
+  if (g) return g;
+
+  if (bestGrid && bestTotal >= 2 && govLeft > 2000000) {
+    const R = makeRepair(p, bestGrid);
+    mcAdaptive(R, 1200000);
+    dbg('mc-late dist=' + R.total + ' gov=' + govLeft);
     if (R.total === 0) return R.grid;
-    g = seedTry(4, 150000, 'seed2');
+    if (R.total > 0) polish(R, 10);
+    noteGrid(R.grid, R.total);
+    if (govLeft > 800000) {
+      g = closersMid(R);
+      if (g) return g;
+      g = seed10FromBest();
+      if (g) return g;
+    }
+  }
+
+  // Phase E: remaining RBP variants while the governor is still healthy.
+  const rbpLate = [[0.6, 0.5, 10, 10], [0.4, 0.55, 20, 6], [0.5, 0.7, 6, 16]];
+  for (const [damp, gamma, rounds, itersPer] of rbpLate) {
+    if (govLeft < 3500000 || bestTotal <= 20) break;
+    oc = opCount;
+    const rb = solveRBP(p, rowDFA, colDFA, rounds, itersPer, damp, gamma);
+    charge(oc);
+    if (!rb.grid) continue;
+    g = runBasin(rb.grid, 'rbpL');
     if (g) return g;
-    g = seedTry(10, 300000, 'seed2');
-    if (g) return g;
+    if (bestTotal <= 20 && govLeft > 800000) {
+      const R = makeRepair(p, bestGrid);
+      g = closersMid(R);
+      if (g) return g;
+    }
   }
   return null;
 }
